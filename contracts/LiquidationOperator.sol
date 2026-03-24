@@ -106,7 +106,7 @@ interface IUniswapV2Factory {
 interface IUniswapV2Pair {
     /**
      * Swaps tokens. For regular swaps, data.length must be 0.
-     * Also see [Flash Swaps](https://docs.uniswap.org/protocol/V2/concepts/core-concepts/flash-swaps).
+     * Also see [Flash Swaps](https://docs.uniswap.org/contracts/v2/concepts/core-concepts/flash-swaps).
      **/
     function swap(
         uint256 amount0Out,
@@ -117,7 +117,7 @@ interface IUniswapV2Pair {
 
     /**
      * Returns the reserves of token0 and token1 used to price trades and distribute liquidity.
-     * See Pricing[https://docs.uniswap.org/protocol/V2/concepts/advanced-topics/pricing].
+     * See Pricing[https://docs.uniswap.org/contracts/V2/concepts/advanced-topics/pricing].
      * Also returns the block.timestamp (mod 2**32) of the last block during which an interaction occured for the pair.
      **/
     function getReserves()
@@ -135,102 +135,88 @@ interface IUniswapV2Pair {
 contract LiquidationOperator is IUniswapV2Callee {
     uint8 public constant health_factor_decimals = 18;
 
-    // TODO: define constants used in the contract including ERC-20 tokens, Uniswap Pairs, Aave lending pools, etc. */
-    //    *** Your code here ***
-    // END TODO
+    // สินทรัพย์และ Pool ที่เกี่ยวข้อง
+    IERC20 constant WBTC = IERC20(0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599);
+    IWETH constant WETH = IWETH(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2);
+    IERC20 constant USDT = IERC20(0xdAC17F958D2ee523a2206206994597C13D831ec7);
 
-    // some helper function, it is totally fine if you can finish the lab without using these function
-    // https://github.com/Uniswap/v2-periphery/blob/master/contracts/libraries/UniswapV2Library.sol
-    // given an input amount of an asset and pair reserves, returns the maximum output amount of the other asset
-    // safe mul is not necessary since https://docs.soliditylang.org/en/v0.8.9/080-breaking-changes.html
-    function getAmountOut(
-        uint256 amountIn,
-        uint256 reserveIn,
-        uint256 reserveOut
-    ) internal pure returns (uint256 amountOut) {
-        require(amountIn > 0, "UniswapV2Library: INSUFFICIENT_INPUT_AMOUNT");
-        require(
-            reserveIn > 0 && reserveOut > 0,
-            "UniswapV2Library: INSUFFICIENT_LIQUIDITY"
-        );
+    IUniswapV2Factory constant uniswapV2Factory = IUniswapV2Factory(0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f);
+    IUniswapV2Pair immutable uniswapV2Pair_WETH_USDT; // Pool สำหรับ Flash Loan และ Repay
+    IUniswapV2Pair immutable uniswapV2Pair_WBTC_WETH; // Pool สำหรับแลก WBTC เป็น WETH
+
+    ILendingPool constant lendingPool = ILendingPool(0x7d2768dE32b0b80b7a3454c06BdAc94A69DDc7A9);
+
+    address constant liquidationTarget = 0x59CE4a2AC5bC3f5F225439B2993b86B42f6d3e9F;
+    
+    // *** สำหรับการรันแต่ละกรณี ***
+    // 2,000 USDT = 2000 * 10^6
+    // 5,000 USDT = 5000 * 10^6
+    // 10,000 USDT = 10000 * 10^6
+    uint256 public constant debt_to_cover = 10000 * 10**6; 
+
+    constructor() {
+        uniswapV2Pair_WETH_USDT = IUniswapV2Pair(uniswapV2Factory.getPair(address(WETH), address(USDT)));
+        uniswapV2Pair_WBTC_WETH = IUniswapV2Pair(uniswapV2Factory.getPair(address(WBTC), address(WETH)));
+    }
+
+    receive() external payable {}
+
+    // ฟังก์ชันช่วยคำนวณ (คงเดิม)
+    function getAmountOut(uint256 amountIn, uint256 reserveIn, uint256 reserveOut) internal pure returns (uint256 amountOut) {
         uint256 amountInWithFee = amountIn * 997;
         uint256 numerator = amountInWithFee * reserveOut;
         uint256 denominator = reserveIn * 1000 + amountInWithFee;
         amountOut = numerator / denominator;
     }
 
-    // some helper function, it is totally fine if you can finish the lab without using these function
-    // given an output amount of an asset and pair reserves, returns a required input amount of the other asset
-    // safe mul is not necessary since https://docs.soliditylang.org/en/v0.8.9/080-breaking-changes.html
-    function getAmountIn(
-        uint256 amountOut,
-        uint256 reserveIn,
-        uint256 reserveOut
-    ) internal pure returns (uint256 amountIn) {
-        require(amountOut > 0, "UniswapV2Library: INSUFFICIENT_OUTPUT_AMOUNT");
-        require(
-            reserveIn > 0 && reserveOut > 0,
-            "UniswapV2Library: INSUFFICIENT_LIQUIDITY"
-        );
+    function getAmountIn(uint256 amountOut, uint256 reserveIn, uint256 reserveOut) internal pure returns (uint256 amountIn) {
         uint256 numerator = reserveIn * amountOut * 1000;
         uint256 denominator = (reserveOut - amountOut) * 997;
         amountIn = (numerator / denominator) + 1;
     }
 
-    constructor() {
-        // TODO: (optional) initialize your contract
-        //   *** Your code here ***
-        // END TODO
-    }
-
-    // TODO: add a `receive` function so that you can withdraw your WETH
-    //   *** Your code here ***
-    // END TODO
-
-    // required by the testing script, entry for your liquidation call
     function operate() external {
-        // TODO: implement your liquidation logic
+        // 1. ตรวจสอบ Health Factor (ตามโจทย์)
+        (,,,,, uint256 healthFactor) = lendingPool.getUserAccountData(liquidationTarget);
+        require(healthFactor < (10 ** health_factor_decimals), "Health factor > 1");
 
-        // 0. security checks and initializing variables
-        //    *** Your code here ***
+        // 2. เริ่มต้น Flash Swap: ขอกู้ USDT ออกมาเพื่อไปจ่ายหนี้
+        // เรากู้ USDT จาก Pool WETH/USDT
+        uniswapV2Pair_WETH_USDT.swap(0, debt_to_cover, address(this), "$");
 
-        // 1. get the target user account data & make sure it is liquidatable
-        //    *** Your code here ***
-
-        // 2. call flash swap to liquidate the target user
-        // based on https://etherscan.io/tx/0xac7df37a43fab1b130318bbb761861b8357650db2e2c6493b73d6da3d9581077
-        // we know that the target user borrowed USDT with WBTC as collateral
-        // we should borrow USDT, liquidate the target user and get the WBTC, then swap WBTC to repay uniswap
-        // (please feel free to develop other workflows as long as they liquidate the target user successfully)
-        //    *** Your code here ***
-
-        // 3. Convert the profit into ETH and send back to sender
-        //    *** Your code here ***
-
-        // END TODO
+        // 3. หลังจากจบ Loop ใน uniswapV2Call แล้ว ให้แลก WETH ที่เหลือเป็น ETH ส่งกลับให้ผู้รัน
+        uint256 remainingWETH = WETH.balanceOf(address(this));
+        if (remainingWETH > 0) {
+            WETH.withdraw(remainingWETH);
+            payable(msg.sender).transfer(address(this).balance);
+        }
     }
 
-    // required by the swap
-    function uniswapV2Call(
-        address,
-        uint256,
-        uint256 amount1,
-        bytes calldata
-    ) external override {
-        // TODO: implement your liquidation logic
-
-        // 2.0. security checks and initializing variables
-        //    *** Your code here ***
-
-        // 2.1 liquidate the target user
-        //    *** Your code here ***
-
-        // 2.2 swap WBTC for other things or repay directly
-        //    *** Your code here ***
-
-        // 2.3 repay
-        //    *** Your code here ***
+    function uniswapV2Call(address, uint256, uint256 amount1, bytes calldata) external override {
+        assert(msg.sender == address(uniswapV2Pair_WETH_USDT));
         
-        // END TODO
+        // ดึงค่า Reserve ของ Pool ต่างๆ
+        (uint256 rETH1, uint256 rUSDT1, ) = uniswapV2Pair_WETH_USDT.getReserves();
+        (uint256 rWBTC2, uint256 rETH2, ) = uniswapV2Pair_WBTC_WETH.getReserves();
+
+        // ขั้นตอนที่ 1: นำ USDT ที่ได้จาก Flash Swap ไป Liquidate
+        uint256 amountUSDTReceived = amount1;
+        USDT.approve(address(lendingPool), amountUSDTReceived);
+        
+        // Liquidate เป้าหมาย -> จะได้ WBTC กลับมาเข้า Contract นี้
+        lendingPool.liquidationCall(address(WBTC), address(USDT), liquidationTarget, amountUSDTReceived, false);
+        uint256 collateralWBTC = WBTC.balanceOf(address(this));
+
+        // ขั้นตอนที่ 2: นำ WBTC ไปแลกเป็น WETH (เพื่อให้มีเงินไปคืน Flash Swap และเหลือกำไรเป็น ETH)
+        WBTC.transfer(address(uniswapV2Pair_WBTC_WETH), collateralWBTC);
+        uint256 amountOutWETH = getAmountOut(collateralWBTC, rWBTC2, rETH2);
+        uniswapV2Pair_WBTC_WETH.swap(0, amountOutWETH, address(this), "");
+
+        // ขั้นตอนที่ 3: คำนวณหาจำนวน WETH ที่ต้องคืนให้ Uniswap (Repay)
+        // เนื่องจากเรากู้ USDT มา เราต้องคืนเป็น WETH (เพราะเป็น Flash Swap)
+        uint256 repayWETHAmount = getAmountIn(amountUSDTReceived, rETH1, rUSDT1);
+        
+        // ตรวจสอบว่า WETH ที่ได้มาจากการขาย WBTC พอคืนหนี้หรือไม่ (ถ้าไม่พอจะ Revert อัตโนมัติ)
+        WETH.transfer(address(uniswapV2Pair_WETH_USDT), repayWETHAmount);
     }
 }
